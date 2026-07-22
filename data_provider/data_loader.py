@@ -3,6 +3,7 @@ import numpy as np
 import pandas as pd
 import glob
 import re
+from bisect import bisect_right
 import torch
 from torch.utils.data import Dataset, DataLoader
 from sklearn.preprocessing import StandardScaler
@@ -328,6 +329,201 @@ class Dataset_Custom(Dataset):
 
     def inverse_transform(self, data):
         return self.scaler.inverse_transform(data)
+
+
+class Dataset_DORIS(Dataset):
+    """Gap- and satellite-aware loader for GCRS DORIS state vectors.
+
+    Expected preprocessing layout::
+
+        root_path/
+            train/*.csv
+            val/*.csv
+            test/*.csv
+            metadata/scaler.npz
+
+    Every CSV represents exactly one satellite.  A sample is created only
+    when its complete encoder/decoder window lies inside one uninterrupted
+    one-minute segment.
+    """
+
+    feature_columns = ['X', 'Y', 'Z', 'Vx', 'Vy', 'Vz']
+    expected_interval_ns = 60 * 1_000_000_000
+
+    def __init__(self, args, root_path, flag='train', size=None,
+                 features='M', data_path=None, target=None, scale=True,
+                 timeenc=0, freq='t', seasonal_patterns=None):
+        self.args = args
+        if size is None:
+            self.seq_len = 96
+            self.label_len = 48
+            self.pred_len = 96
+        else:
+            self.seq_len, self.label_len, self.pred_len = size
+
+        if flag not in ['train', 'val', 'test']:
+            raise ValueError(f"Unsupported DORIS split: {flag}")
+        if features != 'M':
+            raise ValueError(
+                "Dataset_DORIS predicts the complete six-dimensional state; "
+                "use --features M"
+            )
+        if self.label_len > self.seq_len:
+            raise ValueError("label_len cannot exceed seq_len")
+
+        self.flag = flag
+        self.features = features
+        self.scale = scale
+        self.timeenc = timeenc
+        self.freq = freq
+        self.root_path = self._resolve_processed_root(root_path)
+        self.scaler = StandardScaler()
+        self.segments = []
+        self.segment_info = []
+        self.cumulative_windows = []
+        self.__read_data__()
+
+    @staticmethod
+    def _resolve_processed_root(root_path):
+        root = os.path.abspath(root_path)
+        if os.path.isdir(os.path.join(root, 'processed')):
+            root = os.path.join(root, 'processed')
+        return root
+
+    def _load_scaler(self):
+        scaler_path = os.path.join(self.root_path, 'metadata', 'scaler.npz')
+        if os.path.exists(scaler_path):
+            with np.load(scaler_path) as values:
+                columns = values['feature_columns'].tolist()
+                if columns != self.feature_columns:
+                    raise ValueError(
+                        f"DORIS scaler columns {columns} do not match "
+                        f"{self.feature_columns}"
+                    )
+                self.scaler.mean_ = values['mean']
+                self.scaler.var_ = values['var']
+                self.scaler.scale_ = values['scale']
+                self.scaler.n_samples_seen_ = int(values['n_samples_seen'])
+                self.scaler.n_features_in_ = len(self.feature_columns)
+            return
+
+        train_files = sorted(glob.glob(os.path.join(self.root_path, 'train', '*.csv')))
+        if not train_files:
+            raise FileNotFoundError(
+                f"No training CSVs or scaler metadata found below {self.root_path}"
+            )
+        for path in train_files:
+            for chunk in pd.read_csv(
+                    path, usecols=self.feature_columns, chunksize=200000):
+                self.scaler.partial_fit(chunk.to_numpy(dtype=np.float64))
+
+    def _time_features(self, dates):
+        if self.timeenc == 0:
+            return np.column_stack([
+                dates.dt.month.to_numpy(),
+                dates.dt.day.to_numpy(),
+                dates.dt.weekday.to_numpy(),
+                dates.dt.hour.to_numpy(),
+                (dates.dt.minute // 15).to_numpy(),
+            ]).astype(np.float32)
+        return time_features(
+            pd.DatetimeIndex(dates), freq=self.freq
+        ).transpose(1, 0).astype(np.float32)
+
+    def __read_data__(self):
+        if self.scale:
+            self._load_scaler()
+
+        split_dir = os.path.join(self.root_path, self.flag)
+        files = sorted(glob.glob(os.path.join(split_dir, '*.csv')))
+        if not files:
+            raise FileNotFoundError(f"No DORIS CSV files found in {split_dir}")
+
+        total_windows = 0
+        required_rows = self.seq_len + self.pred_len
+        for path in files:
+            frame = pd.read_csv(path, parse_dates=['date'])
+            expected_columns = ['date', *self.feature_columns]
+            if frame.columns.tolist() != expected_columns:
+                raise ValueError(
+                    f"Unexpected columns in {path}: {frame.columns.tolist()} "
+                    f"(expected {expected_columns})"
+                )
+            if frame[expected_columns].isna().any().any():
+                raise ValueError(f"DORIS split contains missing values: {path}")
+            if not frame['date'].is_monotonic_increasing:
+                raise ValueError(f"DORIS timestamps are not sorted: {path}")
+
+            values = frame[self.feature_columns].to_numpy(dtype=np.float64)
+            if self.scale:
+                values = self.scaler.transform(values)
+            values = values.astype(np.float32)
+            stamps = self._time_features(frame['date'])
+
+            timestamps_ns = frame['date'].to_numpy(
+                dtype='datetime64[ns]'
+            ).astype(np.int64)
+            segment_starts = np.r_[
+                0,
+                np.flatnonzero(np.diff(timestamps_ns) != self.expected_interval_ns) + 1,
+            ]
+            segment_ends = np.r_[segment_starts[1:], len(frame)]
+            for start, end in zip(segment_starts, segment_ends):
+                rows = int(end - start)
+                window_count = rows - required_rows + 1
+                if window_count <= 0:
+                    continue
+                self.segments.append((values[start:end], stamps[start:end]))
+                self.segment_info.append({
+                    'file': path,
+                    'start_time': frame.iloc[start]['date'],
+                    'end_time': frame.iloc[end - 1]['date'],
+                    'rows': rows,
+                    'windows': window_count,
+                })
+                total_windows += window_count
+                self.cumulative_windows.append(total_windows)
+
+        if not self.segments:
+            raise ValueError(
+                f"No {self.flag} DORIS segment is long enough for "
+                f"seq_len={self.seq_len} and pred_len={self.pred_len}"
+            )
+
+    def __getitem__(self, index):
+        if index < 0:
+            index += len(self)
+        if index < 0 or index >= len(self):
+            raise IndexError(index)
+
+        segment_index = bisect_right(self.cumulative_windows, index)
+        previous_total = (
+            0 if segment_index == 0
+            else self.cumulative_windows[segment_index - 1]
+        )
+        local_index = index - previous_total
+        values, stamps = self.segments[segment_index]
+
+        s_begin = local_index
+        s_end = s_begin + self.seq_len
+        r_begin = s_end - self.label_len
+        r_end = s_end + self.pred_len
+        return (
+            values[s_begin:s_end],
+            values[r_begin:r_end],
+            stamps[s_begin:s_end],
+            stamps[r_begin:r_end],
+        )
+
+    def __len__(self):
+        return self.cumulative_windows[-1]
+
+    def inverse_transform(self, data):
+        original_shape = data.shape
+        restored = self.scaler.inverse_transform(
+            np.asarray(data).reshape(-1, len(self.feature_columns))
+        )
+        return restored.reshape(original_shape)
 
 
 class Dataset_M4(Dataset):
